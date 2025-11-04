@@ -1,0 +1,978 @@
+echo "# ForceCreativeEmailList" >> README.md
+git init
+git add README.md
+git commit -m "first commit"
+git branch -M main
+git remote add origin https://github.com/forcecreativeai-rgb/ForceCreativeEmailList.git
+git push -u origin main
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, collection, query, onSnapshot, orderBy, deleteDoc, addDoc, updateDoc, getDocs, writeBatch } from 'firebase/firestore';
+
+// --- Global Firebase & Utility Setup ---
+// These variables are provided by the canvas environment
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+const apiKey = ""; // Leave as empty string for runtime injection
+
+// Utility for formatting currency
+const formatCurrency = (amount) => {
+    return new Intl.NumberFormat('en-US', {
+        style: 'currency',
+        currency: 'USD',
+    }).format(amount);
+};
+
+// Utility to calculate the next billing date
+const getNextBillingDate = (lastBilled) => {
+    if (!lastBilled) return 'N/A';
+    const lastDate = lastBilled.toDate ? lastBilled.toDate() : new Date(lastBilled);
+    const nextDate = new Date(lastDate);
+    // Note: We use the month from the last billed date to ensure correct monthly/annual calculation
+    nextDate.setMonth(nextDate.getMonth() + 1);
+    nextDate.setHours(0, 0, 0, 0); 
+    return nextDate;
+};
+
+// --- API Functions for AI Search (Content Expiration) ---
+
+/**
+ * Implements exponential backoff for fetch calls.
+ * @param {function} fn The function to execute.
+ * @param {number} maxRetries Maximum number of retries.
+ */
+const withExponentialBackoff = async (fn, maxRetries = 5) => {
+    for (let i = 0; i < maxRetries; i++) {
+        try {
+            return await fn();
+        } catch (error) {
+            if (i === maxRetries - 1) throw error;
+            const delay = Math.pow(2, i) * 1000 + Math.random() * 1000;
+            await new Promise(resolve => setTimeout(resolve, delay));
+        }
+    }
+};
+
+/**
+ * Calls Gemini API to search for content expiration dates using Google Search grounding.
+ * @param {string} title Content title.
+ * @param {string} service Streaming service name.
+ * @returns {Promise<string | null>} The expiration date string (YYYY-MM-DD) or null.
+ */
+const fetchContentExpiration = async (title, service) => {
+    const userQuery = `When is the show "${title}" scheduled to leave or expire from the streaming service ${service}? Respond only with the date in YYYY-MM-DD format if found. If it is not leaving or the date is unknown, respond with 'N/A'.`;
+
+    const payload = {
+        contents: [{ parts: [{ text: userQuery }] }],
+        // Using Google Search grounding tool
+        tools: [{ "google_search": {} }], 
+        systemInstruction: {
+            parts: [{ text: "You are a specialized content database AI. Your task is to find a single, specific date (YYYY-MM-DD) for a streaming show's removal. You MUST respond with a JSON object according to the provided schema, only containing the key 'expirationDate'. If no specific date is found, the value MUST be 'N/A'." }]
+        },
+        generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: "OBJECT",
+                properties: {
+                    "expirationDate": { "type": "STRING", description: "The date the show leaves the platform, or 'N/A'." }
+                }
+            }
+        }
+    };
+
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    const executeFetch = async () => {
+        const response = await fetch(apiUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+            throw new Error(`API call failed with status: ${response.status}`);
+        }
+
+        const result = await response.json();
+        const jsonText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+        
+        if (jsonText) {
+            try {
+                const parsed = JSON.parse(jsonText);
+                const dateString = parsed.expirationDate;
+
+                if (dateString && dateString !== 'N/A') {
+                    // Validate basic date format
+                    if (/^\d{4}-\d{2}-\d{2}$/.test(dateString)) {
+                        return dateString;
+                    }
+                }
+            } catch (e) {
+                console.error("Failed to parse AI response JSON:", e);
+            }
+        }
+        return null;
+    };
+
+    try {
+        return await withExponentialBackoff(executeFetch);
+    } catch (e) {
+        console.error("Gemini API search failed after retries:", e);
+        // Note: Returning null to avoid app break.
+        return null;
+    }
+};
+
+// --- Subscription Interfaces & Constants ---
+
+const SubscriptionStatus = {
+    ACTIVE: 'Active',
+    PAUSED: 'Paused',
+    TRIAL: 'Trial'
+};
+
+const SubscriptionCycle = {
+    MONTHLY: 'Monthly',
+    ANNUALLY: 'Annually'
+};
+
+// --- Mock Data Definitions ---
+const MOCK_SUBSCRIPTIONS = [
+    // Current Date is roughly Oct 30, 2025
+    { name: 'Netflix Premium', cost: 22.99, lastBilled: new Date('2025-10-15'), status: 'Active', cycle: 'Monthly', email: 'user@netflix.com', password: 'hint1' },
+    { name: 'Max (HBO)', cost: 15.99, lastBilled: new Date('2025-09-28'), status: 'Active', cycle: 'Monthly', email: '', password: 'hint2' },
+    { name: 'Disney+ (Annual)', cost: 139.99, lastBilled: new Date('2025-06-01'), status: 'Active', cycle: 'Annually', email: '', password: 'hint3' },
+    { name: 'Apple TV+', cost: 9.99, lastBilled: new Date('2025-10-10'), status: 'Paused', cycle: 'Monthly', email: '', password: 'hint4' },
+    { name: 'Peacock Trial', cost: 0.00, lastBilled: new Date('2025-10-20'), status: 'Trial', cycle: 'Monthly', email: '', password: 'hint5' },
+];
+
+const MOCK_CONTENT = [
+    // Content 1: Expiring Soon (Triggers optimization warning) - Expires before Max's next bill (Oct 28 -> Nov 28)
+    { title: 'The Last Watchmaker', service: 'Max (HBO)', releaseDate: new Date('2025-09-01'), expirationDate: new Date('2025-11-15'), viewingTime: 5.5, isWatched: false, isCheckingExpiration: false },
+    // Content 2: New Release (Nextflix is due for bill on Nov 15, but this releases Nov 2) - Should NOT trigger pause suggestion
+    { title: 'Arcane S2', service: 'Netflix Premium', releaseDate: new Date('2025-11-02'), expirationDate: null, viewingTime: 8.0, isWatched: false, isCheckingExpiration: false },
+    // Content 3: Watched (Does not affect queue/optimizations)
+    { title: 'Great British Bake Off S13', service: 'Max (HBO)', releaseDate: new Date('2025-10-15'), expirationDate: null, viewingTime: 12.0, isWatched: true, isCheckingExpiration: false },
+    // Content 4: Upcoming/Non-Urgent (Will trigger optimization pause warning for Disney+, which bills June 2026)
+    { title: 'Mandalorian S4', service: 'Disney+ (Annual)', releaseDate: new Date('2026-01-01'), expirationDate: null, viewingTime: 6.0, isWatched: false, isCheckingExpiration: false },
+    // Content 5: Content for service with bill far off (Disney+)
+    { title: 'Black Mirror S7', service: 'Netflix Premium', releaseDate: new Date('2026-03-01'), expirationDate: null, viewingTime: 6.0, isWatched: false, isCheckingExpiration: false },
+];
+// --- Form Components ---
+
+const SubscriptionForm = ({ db, userId, currentSub, setCurrentSub, setIsModalOpen }) => {
+    const [sub, setSub] = useState(currentSub || {
+        name: '', cost: '', lastBilled: new Date().toISOString().substring(0, 10),
+        status: SubscriptionStatus.ACTIVE, cycle: SubscriptionCycle.MONTHLY,
+        email: '', password: '' // Added fields
+    });
+    
+    useEffect(() => {
+        setSub(currentSub || {
+            name: '', cost: '', lastBilled: new Date().toISOString().substring(0, 10),
+            status: SubscriptionStatus.ACTIVE, cycle: SubscriptionCycle.MONTHLY,
+            email: '', password: ''
+        });
+    }, [currentSub]);
+
+    const handleChange = (e) => {
+        const { name, value } = e.target;
+        setSub(prev => ({ ...prev, [name]: value }));
+    };
+
+    const handleSubmit = async (e) => {
+        e.preventDefault();
+        if (!db || !userId) { console.error("Firestore or User not ready."); return; }
+
+        const costValue = parseFloat(sub.cost);
+        if (isNaN(costValue) || costValue < 0) { console.error("Please enter a valid cost."); return; }
+
+        const subData = {
+            ...sub,
+            cost: costValue,
+            lastBilled: new Date(sub.lastBilled),
+            status: sub.status || SubscriptionStatus.ACTIVE,
+            cycle: sub.cycle || SubscriptionCycle.MONTHLY,
+            name: sub.name.trim().split(' ').map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' '),
+        };
+
+        try {
+            const path = `artifacts/${appId}/users/${userId}/subscriptions`;
+            if (currentSub && currentSub.id) {
+                await updateDoc(doc(db, path, currentSub.id), subData);
+            } else {
+                await addDoc(collection(db, path), subData);
+            }
+            setIsModalOpen(false);
+            setCurrentSub(null);
+        } catch (error) {
+            console.error("Error adding/updating subscription:", error);
+        }
+    };
+
+    return (
+        <form onSubmit={handleSubmit} className="space-y-4">
+            <div>
+                <label className="block text-sm font-medium text-gray-300">Service Name</label>
+                <input type="text" name="name" value={sub.name} onChange={handleChange} required className="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-gray-100 shadow-sm p-2" placeholder="Netflix, Disney+, etc." />
+            </div>
+            <div className="flex space-x-4">
+                <div className="w-1/2">
+                    <label className="block text-sm font-medium text-gray-300">Monthly Cost ($)</label>
+                    <input type="number" name="cost" value={sub.cost} onChange={handleChange} required min="0" step="0.01" className="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-gray-100 shadow-sm p-2" placeholder="15.49" />
+                </div>
+                <div className="w-1/2">
+                    <label className="block text-sm font-medium text-gray-300">Last Billed Date</label>
+                    <input type="date" name="lastBilled" value={sub.lastBilled} onChange={handleChange} required className="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-gray-100 shadow-sm p-2" />
+                </div>
+            </div>
+            {/* NEW FIELDS */}
+            <div className="flex space-x-4">
+                <div className="w-1/2">
+                    <label className="block text-sm font-medium text-gray-300">Account Email (Optional)</label>
+                    <input type="email" name="email" value={sub.email} onChange={handleChange} className="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-gray-100 shadow-sm p-2" placeholder="user@streamer.com" />
+                </div>
+                <div className="w-1/2">
+                    <label className="block text-sm font-medium text-gray-300">Password Hint (Optional)</label>
+                    <input type="text" name="password" value={sub.password} onChange={handleChange} className="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-gray-100 shadow-sm p-2" placeholder="Not storing actual password, use a hint" />
+                </div>
+            </div>
+            {/* END NEW FIELDS */}
+            <div className="flex space-x-4">
+                 <div className="w-1/2">
+                    <label className="block text-sm font-medium text-gray-300">Billing Cycle</label>
+                    <select name="cycle" value={sub.cycle} onChange={handleChange} className="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-gray-100 shadow-sm p-2">
+                        {Object.values(SubscriptionCycle).map(cycle => (
+                            <option key={cycle} value={cycle}>{cycle}</option>
+                        ))}
+                    </select>
+                </div>
+                <div className="w-1/2">
+                    <label className="block text-sm font-medium text-gray-300">Status</label>
+                    <select name="status" value={sub.status} onChange={handleChange} className="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-gray-100 shadow-sm p-2">
+                        {Object.values(SubscriptionStatus).map(status => (
+                            <option key={status} value={status}>{status}</option>
+                        ))}
+                    </select>
+                </div>
+            </div>
+
+            <div className="pt-4 flex justify-end space-x-3">
+                <button type="button" onClick={() => { setIsModalOpen(false); setCurrentSub(null); }} className="px-4 py-2 text-sm font-medium text-gray-300 bg-gray-600 rounded-lg hover:bg-gray-500">
+                    Cancel
+                </button>
+                <button type="submit" className="px-4 py-2 text-sm font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 shadow-md transition duration-150">
+                    {currentSub ? 'Update Subscription' : 'Add Subscription'}
+                </button>
+            </div>
+        </form>
+    );
+};
+
+const ContentForm = ({ db, userId, currentContent, setCurrentContent, setIsContentModalOpen, subscriptions }) => {
+    const [content, setContent] = useState(currentContent || {
+        title: '', service: subscriptions[0]?.name || '', 
+        releaseDate: new Date().toISOString().substring(0, 10),
+        expirationDate: '', // Added field
+        viewingTime: '', isWatched: false,
+    });
+
+    useEffect(() => {
+        setContent(currentContent || {
+            title: '', service: subscriptions[0]?.name || '',
+            releaseDate: new Date().toISOString().substring(0, 10),
+            expirationDate: '',
+            viewingTime: '', isWatched: false,
+        });
+    }, [currentContent, subscriptions]);
+
+    const handleChange = (e) => {
+        const { name, value, type, checked } = e.target;
+        setContent(prev => ({ ...prev, [name]: type === 'checkbox' ? checked : value }));
+    };
+
+    const handleSubmit = async (e) => {
+        e.preventDefault();
+        if (!db || !userId) return;
+
+        const timeValue = parseFloat(content.viewingTime);
+        if (isNaN(timeValue) || timeValue <= 0) {
+             console.error("Please enter a valid viewing time.");
+             return;
+        }
+
+        const contentData = {
+            ...content,
+            releaseDate: new Date(content.releaseDate),
+            // Convert expirationDate string to Date object if it exists
+            expirationDate: content.expirationDate ? new Date(content.expirationDate) : null,
+            viewingTime: timeValue,
+            title: content.title.trim(),
+            isCheckingExpiration: false, // Ensure this flag is reset on save
+        };
+
+        try {
+            const path = `artifacts/${appId}/users/${userId}/content`;
+            if (currentContent && currentContent.id) {
+                await updateDoc(doc(db, path, currentContent.id), contentData);
+            } else {
+                await addDoc(collection(db, path), contentData);
+            }
+            setIsContentModalOpen(false);
+            setCurrentContent(null);
+        } catch (error) {
+            console.error("Error adding/updating content:", error);
+        }
+    };
+
+    return (
+        <form onSubmit={handleSubmit} className="space-y-4">
+            <div>
+                <label className="block text-sm font-medium text-gray-300">Title</label>
+                <input type="text" name="title" value={content.title} onChange={handleChange} required className="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-gray-100 shadow-sm p-2" placeholder="The Floor is Lava: Season 3" />
+            </div>
+            <div className="flex space-x-4">
+                <div className="w-1/3">
+                    <label className="block text-sm font-medium text-gray-300">Streaming Service</label>
+                    <select name="service" value={content.service} onChange={handleChange} required className="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-gray-100 shadow-sm p-2">
+                        {subscriptions.map(sub => (
+                            <option key={sub.id} value={sub.name}>{sub.name}</option>
+                        ))}
+                    </select>
+                </div>
+                <div className="w-1/3">
+                    <label className="block text-sm font-medium text-gray-300">Release Date</label>
+                    <input type="date" name="releaseDate" value={content.releaseDate.toISOString ? content.releaseDate.toISOString().substring(0, 10) : content.releaseDate} onChange={handleChange} required className="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-gray-100 shadow-sm p-2" />
+                </div>
+                {/* NEW FIELD: EXPIRATION DATE */}
+                <div className="w-1/3">
+                    <label className="block text-sm font-medium text-gray-300">Expiration Date (Optional)</label>
+                    <input type="date" name="expirationDate" value={content.expirationDate?.toISOString ? content.expirationDate.toISOString().substring(0, 10) : content.expirationDate || ''} onChange={handleChange} className="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-gray-100 shadow-sm p-2" />
+                </div>
+            </div>
+            <div>
+                <label className="block text-sm font-medium text-gray-300">Estimated Viewing Time (Hours)</label>
+                <input type="number" name="viewingTime" value={content.viewingTime} onChange={handleChange} required min="0.1" step="0.1" className="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-gray-100 shadow-sm p-2" placeholder="10.5 (for a 10 episode season)" />
+            </div>
+
+            <div className="flex justify-end space-x-3 pt-4">
+                <button type="button" onClick={() => { setIsContentModalOpen(false); setCurrentContent(null); }} className="px-4 py-2 text-sm font-medium text-gray-300 bg-gray-600 rounded-lg hover:bg-gray-500">
+                    Cancel
+                </button>
+                <button type="submit" className="px-4 py-2 text-sm font-medium text-white bg-green-600 rounded-lg hover:bg-green-700 shadow-md transition duration-150">
+                    {currentContent ? 'Update Content' : 'Add Content'}
+                </button>
+            </div>
+        </form>
+    );
+};
+
+// --- Modal Component ---
+
+const Modal = ({ isOpen, onClose, title, children }) => {
+    if (!isOpen) return null;
+
+    return (
+        <div className="fixed inset-0 bg-gray-800 bg-opacity-75 overflow-y-auto h-full w-full z-50 flex justify-center items-center">
+            <div className="relative bg-gray-900 rounded-xl shadow-2xl p-6 w-11/12 max-w-lg">
+                <div className="flex justify-between items-center pb-3 border-b border-gray-700">
+                    <h3 className="text-xl font-semibold text-gray-100">{title}</h3>
+                    <button onClick={onClose} className="text-gray-400 hover:text-gray-200 transition">
+                        <svg className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" /></svg>
+                    </button>
+                </div>
+                <div className="mt-4">
+                    {children}
+                </div>
+            </div>
+        </div>
+    );
+};
+
+// --- Main App Component ---
+
+const App = () => {
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    
+    // Data States
+    const [subscriptions, setSubscriptions] = useState([]);
+    const [contentQueue, setContentQueue] = useState([]);
+
+    // Modal States
+    const [isModalOpen, setIsModalOpen] = useState(false);
+    const [isContentModalOpen, setIsContentModalOpen] = useState(false);
+    const [currentSub, setCurrentSub] = useState(null);
+    const [currentContent, setCurrentContent] = useState(null);
+
+    // --- 4. Mock Data Seeder ---
+    // Use useCallback to memoize the function, preventing unnecessary re-creation
+    const seedMockData = useCallback(async (firestore, uid) => {
+        const subsCollection = collection(firestore, `artifacts/${appId}/users/${uid}/subscriptions`);
+        const contentCollection = collection(firestore, `artifacts/${appId}/users/${uid}/content`);
+
+        try {
+            // Check if subscriptions collection is empty
+            const subsSnapshot = await getDocs(subsCollection);
+            if (subsSnapshot.empty) {
+                console.log("Seeding mock subscriptions and content...");
+                const batch = writeBatch(firestore);
+
+                // Add Subscriptions
+                MOCK_SUBSCRIPTIONS.forEach(sub => {
+                    const newDocRef = doc(subsCollection);
+                    batch.set(newDocRef, sub);
+                });
+
+                // Add Content
+                MOCK_CONTENT.forEach(content => {
+                    const newDocRef = doc(contentCollection);
+                    batch.set(newDocRef, content);
+                });
+
+                await batch.commit();
+                console.log("Mock data seeding complete.");
+            }
+        } catch (error) {
+            console.error("Error during mock data seeding:", error);
+        }
+    }, []);
+
+    // --- 1. Firebase Initialization and Authentication ---
+    useEffect(() => {
+        if (Object.keys(firebaseConfig).length > 0) {
+            const app = initializeApp(firebaseConfig);
+            const firestore = getFirestore(app);
+            const authInstance = getAuth(app);
+            setDb(firestore);
+            setAuth(authInstance);
+
+            const handleUserAuth = (user) => {
+                 if (user) {
+                    setUserId(user.uid);
+                    seedMockData(firestore, user.uid);
+                } else {
+                    if (!initialAuthToken) {
+                         signInAnonymously(authInstance).then(userCredential => {
+                             setUserId(userCredential.user.uid);
+                             seedMockData(firestore, userCredential.user.uid);
+                         }).catch(e => console.error("Anonymous sign in failed:", e));
+                    }
+                }
+                setIsAuthReady(true);
+            };
+
+            const unsubscribe = onAuthStateChanged(authInstance, handleUserAuth);
+            
+            if (initialAuthToken) {
+                 signInWithCustomToken(authInstance, initialAuthToken)
+                    .then(userCredential => {
+                         handleUserAuth(userCredential.user);
+                    })
+                    .catch(e => console.error("Custom token sign in failed:", e));
+            } else {
+                 // Initial check for existing anonymous session
+                 if (authInstance.currentUser && !authInstance.currentUser.isAnonymous) {
+                     handleUserAuth(authInstance.currentUser);
+                 }
+            }
+            
+            return () => unsubscribe();
+        }
+    }, [firebaseConfig, initialAuthToken, seedMockData]);
+
+    // --- 2. Firestore Data Fetching (Subscriptions) ---
+    useEffect(() => {
+        if (db && userId) {
+            const subsRef = collection(db, `artifacts/${appId}/users/${userId}/subscriptions`);
+            const q = query(subsRef, orderBy("name"));
+
+            const unsubscribe = onSnapshot(q, (snapshot) => {
+                const subs = snapshot.docs.map(doc => {
+                    const data = doc.data();
+                    return {
+                        id: doc.id,
+                        ...data,
+                        lastBilled: data.lastBilled?.toDate ? data.lastBilled.toDate() : data.lastBilled,
+                    };
+                });
+                setSubscriptions(subs);
+            }, (error) => console.error("Error fetching subscriptions:", error));
+
+            return () => unsubscribe();
+        }
+    }, [db, userId]);
+
+    // --- 3. Firestore Data Fetching (Content Queue) ---
+    useEffect(() => {
+        if (db && userId) {
+            const contentRef = collection(db, `artifacts/${appId}/users/${userId}/content`);
+            
+            // FIX: Removed multiple orderBy clauses to avoid index requirement.
+            const q = query(contentRef); 
+
+            const unsubscribe = onSnapshot(q, (snapshot) => {
+                const content = snapshot.docs.map(doc => {
+                    const data = doc.data();
+                    return {
+                        id: doc.id,
+                        ...data,
+                        releaseDate: data.releaseDate?.toDate ? data.releaseDate.toDate() : data.releaseDate,
+                        expirationDate: data.expirationDate?.toDate ? data.expirationDate.toDate() : data.expirationDate,
+                        // Ensure isCheckingExpiration exists for the UI state
+                        isCheckingExpiration: data.isCheckingExpiration || false, 
+                    };
+                });
+                
+                // Client-side sorting: Prioritize by Expiration Date, then by Release Date
+                content.sort((a, b) => {
+                    // Treat null/undefined expiration dates as "forever" (Infinity)
+                    const expA = a.expirationDate ? a.expirationDate.getTime() : Infinity;
+                    const expB = b.expirationDate ? b.expirationDate.getTime() : Infinity;
+                    
+                    // 1. Sort by Expiration Date (earliest expiring first)
+                    if (expA !== expB) {
+                        return expA - expB;
+                    }
+                    
+                    // 2. If expiration dates are the same (or both null/Infinity), sort by Release Date (oldest release first)
+                    const releaseA = a.releaseDate.getTime();
+                    const releaseB = b.releaseDate.getTime();
+                    return releaseA - releaseB;
+                });
+                
+                setContentQueue(content);
+            }, (error) => console.error("Error fetching content:", error));
+
+            return () => unsubscribe();
+        }
+    }, [db, userId]);
+
+    // --- CRUD Operations ---
+    const handleDelete = async (collectionName, id) => {
+        // NOTE: Changed to console.error instead of window.confirm for container compatibility
+        console.warn(`Attempting to delete item with ID: ${id} from collection: ${collectionName}.`);
+        try {
+            const path = `artifacts/${appId}/users/${userId}/${collectionName}`;
+            await deleteDoc(doc(db, path, id));
+        } catch (error) {
+            console.error(`Error deleting ${collectionName}:`, error);
+        }
+    };
+
+    const handleContentStatusToggle = async (content) => {
+        try {
+            const path = `artifacts/${appId}/users/${userId}/content`;
+            await updateDoc(doc(db, path, content.id), {
+                isWatched: !content.isWatched
+            });
+        } catch (error) {
+            console.error("Error updating content status:", error);
+        }
+    };
+    
+    // --- AI Expiration Search and Update ---
+    const handleCheckExpiration = async (content) => {
+        if (!db || !userId) return;
+
+        // 1. Set loading state in Firestore
+        const contentPath = `artifacts/${appId}/users/${userId}/content`;
+        try {
+            await updateDoc(doc(db, contentPath, content.id), {
+                isCheckingExpiration: true
+            });
+        } catch (error) {
+            console.error("Failed to set loading state:", error);
+            // Don't return, proceed to attempt API call
+        }
+
+        // 2. Perform AI Search
+        const dateString = await fetchContentExpiration(content.title, content.service);
+
+        // 3. Update Firestore with result and unset loading state
+        try {
+            const updatePayload = {
+                isCheckingExpiration: false,
+                // Only update expirationDate if a valid date string was returned
+                expirationDate: dateString ? new Date(dateString) : content.expirationDate || null,
+            };
+
+            await updateDoc(doc(db, contentPath, content.id), updatePayload);
+            
+            if (dateString) {
+                console.log(`Successfully found and updated expiration date for ${content.title} to ${dateString}.`);
+            } else {
+                console.log(`Could not find a confirmed expiration date for ${content.title}.`);
+            }
+        } catch (error) {
+            console.error("Failed to update content with expiration result:", error);
+        }
+    };
+    
+    const handleEditSubscription = (sub) => {
+        const lastBilledString = sub.lastBilled ? sub.lastBilled.toISOString().substring(0, 10) : new Date().toISOString().substring(0, 10);
+        setCurrentSub({ ...sub, lastBilled: lastBilledString });
+        setIsModalOpen(true);
+    };
+
+    // --- Calculations ---
+    const { totalMonthlyCost, activeSubscriptionCount } = useMemo(() => {
+        const cost = subscriptions
+            .filter(sub => sub.status === SubscriptionStatus.ACTIVE || sub.status === SubscriptionStatus.TRIAL)
+            .reduce((sum, sub) => {
+                // Annual subscriptions are factored as monthly for total monthly cost
+                const monthlyCost = sub.cycle === SubscriptionCycle.ANNUALLY ? sub.cost / 12 : sub.cost;
+                return sum + monthlyCost;
+            }, 0);
+        
+        const activeCount = subscriptions.filter(sub => sub.status === SubscriptionStatus.ACTIVE || sub.status === SubscriptionStatus.TRIAL).length;
+
+        return {
+            totalMonthlyCost: cost,
+            activeSubscriptionCount: activeCount,
+        };
+    }, [subscriptions]);
+
+    // --- Optimization Logic (Key Feature) ---
+    const optimizationSuggestions = useMemo(() => {
+        const suggestions = [];
+        const today = new Date();
+        const thirtyDaysLater = new Date();
+        thirtyDaysLater.setDate(today.getDate() + 30);
+
+        const activeSubs = subscriptions.filter(sub => sub.status === SubscriptionStatus.ACTIVE);
+
+        activeSubs.forEach(sub => {
+            const nextBillDate = getNextBillingDate(sub.lastBilled);
+            
+            // 1. Identify services with no immediate content
+            const upcomingContent = contentQueue
+                .filter(c => c.service === sub.name && !c.isWatched)
+                .sort((a, b) => {
+                    const releaseA = a.releaseDate.getTime();
+                    const releaseB = b.releaseDate.getTime();
+                    return releaseA - releaseB;
+                });
+            
+            const nextContentRelease = upcomingContent[0];
+
+            // If the next billing date is within the next 30 days AND there's no new content until after that bill
+            if (nextBillDate instanceof Date && nextBillDate < thirtyDaysLater) {
+                if (!nextContentRelease || nextContentRelease.releaseDate > nextBillDate) {
+                    const daysUntilNextBill = Math.ceil((nextBillDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+                    
+                    if (daysUntilNextBill > 0) {
+                         suggestions.push({
+                            id: sub.id,
+                            service: sub.name,
+                            cost: sub.cost,
+                            action: 'Pause/Cancel',
+                            reason: `Your next bill for ${sub.name} is in ${daysUntilNextBill} days. No new content is due until ${nextContentRelease ? nextContentRelease.toLocaleDateString() : 'N/A'}. Consider pausing before ${nextBillDate.toLocaleDateString()}.`,
+                        });
+                    }
+                }
+            }
+            
+            // 2. Identify expiring trials or expiring content
+            const expiringSoon = contentQueue.find(c => c.service === sub.name && !c.isWatched && c.expirationDate && c.expirationDate > today && c.expirationDate < nextBillDate);
+            
+            if (expiringSoon) {
+                 const daysUntilExpiration = Math.ceil((expiringSoon.expirationDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+                 if (daysUntilExpiration > 0) {
+                     suggestions.push({
+                        id: sub.id + "-exp",
+                        service: sub.name,
+                        cost: sub.cost,
+                        action: 'Prioritize/Keep',
+                        reason: `WATCH NOW: "${expiringSoon.title}" is expiring on ${expiringSoon.expirationDate.toLocaleDateString()}, which is before your next bill on ${nextBillDate.toLocaleDateString()}.`,
+                        isUrgent: true
+                    });
+                 }
+            }
+
+            if (sub.status === SubscriptionStatus.TRIAL) {
+                 const daysSinceStart = Math.ceil((today.getTime() - sub.lastBilled.getTime()) / (1000 * 60 * 60 * 24));
+                 if (daysSinceStart > 10) { 
+                     suggestions.push({
+                        id: sub.id + "-trial",
+                        service: sub.name,
+                        cost: sub.cost,
+                        action: 'Review Trial',
+                        reason: `Your ${sub.name} trial is likely nearing expiration (${30 - daysSinceStart} days left if it's a 30-day trial). Decide whether to keep or cancel soon!`,
+                    });
+                 }
+            }
+        });
+
+        // Filter and prioritize urgent suggestions
+        const uniqueSuggestions = suggestions.filter((v,i,a)=>a.findIndex(t=>(t.service === v.service && t.isUrgent === v.isUrgent))===i);
+        uniqueSuggestions.sort((a, b) => (b.isUrgent ? 1 : 0) - (a.isUrgent ? 1 : 0));
+        
+        return uniqueSuggestions.slice(0, 5);
+    }, [subscriptions, contentQueue]);
+
+    if (!isAuthReady) {
+        return (
+            <div className="flex justify-center items-center h-screen bg-gray-900">
+                <p className="text-xl text-indigo-400 animate-pulse">
+                    Loading Stream Buddy...
+                </p>
+            </div>
+        );
+    }
+
+    // --- Helper Component Renderers ---
+    const ContentQueueList = () => (
+        <div className="bg-gray-800 p-6 rounded-xl card h-96 overflow-y-auto xl:col-span-2">
+            <div className="flex justify-between items-center mb-4">
+                <h3 className="text-xl font-semibold text-gray-100">Content Queue & Pipeline</h3>
+                <button 
+                    onClick={() => setIsContentModalOpen(true)}
+                    disabled={subscriptions.length === 0}
+                    title={subscriptions.length === 0 ? "Add a subscription first" : "Add New Content"}
+                    className="flex items-center space-x-1 px-3 py-1 text-sm font-medium text-white bg-green-600 rounded-lg hover:bg-green-700 transition disabled:bg-gray-600 disabled:text-gray-400">
+                    <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4" /></svg>
+                    <span>Content</span>
+                </button>
+            </div>
+
+            {subscriptions.length === 0 ? (
+                 <p className="text-center text-gray-400 italic mt-10">Add at least one subscription to start planning content.</p>
+            ) : contentQueue.length === 0 ? (
+                <p className="text-center text-gray-400 italic mt-10">Your queue is empty. Add upcoming shows/movies to maximize your budget!</p>
+            ) : (
+                <ul className="space-y-3">
+                    {contentQueue.map(content => {
+                        const isExpiringSoon = content.expirationDate && content.expirationDate > new Date() && content.expirationDate < getNextBillingDate(subscriptions.find(s => s.name === content.service)?.lastBilled);
+                        const expirationText = content.expirationDate ? `Expires: ${content.expirationDate.toLocaleDateString()}` : 'No known expiration.';
+                        const containerClass = content.isWatched ? 'bg-gray-700 border-gray-600' :
+                                               isExpiringSoon ? 'bg-red-900/50 border-red-700 shadow-lg' :
+                                               'bg-gray-700 border-gray-600 hover:shadow-sm';
+                        const titleClass = content.isWatched ? 'line-through text-gray-400' : 'text-gray-100';
+                        
+                        return (
+                            <li key={content.id} className={`p-3 rounded-lg border flex justify-between items-center transition duration-300 ${containerClass}`}>
+                                <div className="flex-grow">
+                                    <p className={`font-semibold ${titleClass}`}>{content.title}</p>
+                                    <p className="text-sm text-gray-400">
+                                        <span className="font-medium text-indigo-400">{content.service}</span> • 
+                                        <span className="ml-1 text-xs">Releases: {content.releaseDate.toLocaleDateString()}</span>
+                                    </p>
+                                    <p className={`text-xs mt-1 ${isExpiringSoon ? 'text-red-400 font-bold' : 'text-gray-400'}`}>{expirationText}</p>
+                                </div>
+                                <div className="flex space-x-2 items-center">
+                                    {/* AI CHECK EXPIRATION BUTTON */}
+                                    <button 
+                                        onClick={() => handleCheckExpiration(content)}
+                                        disabled={content.isCheckingExpiration}
+                                        title="Check Expiration Date (AI Search)"
+                                        className={`p-1.5 rounded-full text-white transition ${content.isCheckingExpiration ? 'bg-gray-500 animate-spin' : 'bg-blue-600 hover:bg-blue-700'}`}
+                                    >
+                                        {content.isCheckingExpiration ? (
+                                            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 4.75V6.25" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/><path d="M17.1266 6.87337L16.0601 7.93989" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/><path d="M19.25 12H17.75" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/><path d="M17.1266 17.1266L16.0601 16.0601" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/><path d="M12 17.75V19.25" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/><path d="M7.93989 16.0601L6.87337 17.1266" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/><path d="M6.25 12H4.75" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/><path d="M7.93989 7.93989L6.87337 6.87337" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/></svg>
+                                        ) : (
+                                            <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3.055 11H5a2 2 0 012 2v1a2 2 0 002 2 2 2 0 012 2v2.945M8 3.935V5.5A2.5 2.5 0 0010.5 8h1.5M12 11h9.055a11.95 11.95 0 01-1.889 2.057l-1.921 1.921A1.95 1.95 0 0117 17.121v2.905m-2.905-2.905l-1.921-1.921A1.95 1.95 0 0115 14.881V13a2 2 0 00-2-2h-2m4 12V16.5A2.5 2.5 0 0014.5 14H13" /></svg>
+                                        )}
+                                    </button>
+                                    
+                                    <button
+                                        onClick={() => handleContentStatusToggle(content)}
+                                        title={content.isWatched ? "Mark Unwatched" : "Mark Watched"}
+                                        className={`p-1.5 rounded-full ${content.isWatched ? 'bg-yellow-600 hover:bg-yellow-700' : 'bg-indigo-600 hover:bg-indigo-700'} text-white transition`}
+                                    >
+                                        <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7" /></svg>
+                                    </button>
+                                    <button
+                                        onClick={() => { setCurrentContent(content); setIsContentModalOpen(true); }}
+                                        title="Edit Content"
+                                        className="text-gray-400 hover:text-indigo-400 transition p-1"
+                                    >
+                                        <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" /></svg>
+                                    </button>
+                                    <button onClick={() => handleDelete('content', content.id)} title="Delete Content" className="text-gray-400 hover:text-red-500 transition p-1">
+                                        <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" /></svg>
+                                    </button>
+                                </div>
+                            </li>
+                        );
+                    })}
+                </ul>
+            )}
+        </div>
+    );
+    
+    const OptimizationPanel = () => (
+        <div className="bg-gray-800 p-6 rounded-xl card h-96 overflow-y-auto">
+            <h3 className="text-xl font-semibold text-gray-100 mb-4">Optimization Suggestions</h3>
+            
+            {optimizationSuggestions.length === 0 ? (
+                <div className="text-center py-10">
+                    <p className="text-gray-400 italic">No immediate savings opportunities found!</p>
+                    <p className="text-sm text-gray-500 mt-2">Keep tracking your subscriptions and content queue.</p>
+                </div>
+            ) : (
+                <ul className="space-y-4">
+                    {optimizationSuggestions.map((s, index) => (
+                        <li key={index} className={`border-l-4 p-4 rounded-r-lg shadow-sm ${s.isUrgent ? 'bg-red-900/50 border-red-700' : 'bg-yellow-900/50 border-yellow-700'}`}>
+                            <p className={`text-base font-semibold ${s.isUrgent ? 'text-red-300' : 'text-yellow-300'}`}>
+                                {s.isUrgent ? 'URGENT: ' : 'SAVE '} {s.isUrgent ? 'Prioritize Watch' : formatCurrency(s.cost) + ' from ' + s.service}
+                            </p>
+                            <p className={`text-sm mt-1 ${s.isUrgent ? 'text-red-400' : 'text-yellow-400'}`}>{s.reason}</p>
+                            <p className="text-xs font-medium mt-2">
+                                <span className={`px-2 py-0.5 rounded-full ${s.isUrgent ? 'bg-red-700 text-red-100' : 'bg-yellow-700 text-yellow-100'}`}>{s.action}</span>
+                            </p>
+                        </li>
+                    ))}
+                </ul>
+            )}
+        </div>
+    );
+    
+    const DealsAndEventsPanel = () => (
+        <div className="bg-gray-800 p-6 rounded-xl card h-96 overflow-y-auto">
+            <h3 className="text-xl font-semibold text-gray-100 mb-4">Deals & Live Events</h3>
+            <div className="space-y-4">
+                <div className="bg-indigo-900/50 border-l-4 border-indigo-700 p-4 rounded-r-lg">
+                    <p className="font-semibold text-indigo-300">Limited-Time Deal: Hulu</p>
+                    <p className="text-sm text-indigo-400">Get 3 Months of Hulu (Ad-Supported) for only $1.99/mo (was $7.99/mo). Great for binge-watching! <a href="#" className="font-medium underline text-indigo-200 hover:text-indigo-100">Claim Offer</a></p>
+                </div>
+                <div className="border-t border-gray-700 pt-4">
+                    <p className="font-semibold text-gray-300">Where to Watch: NFL Super Bowl (2026)</p>
+                    <p className="text-sm text-gray-400 mt-1">
+                        <span className="font-medium text-red-400">Current Outlet: FOX/Paramount+.</span><br/>
+                        Best options: **YouTube TV** (free trial available) or **FuboTV**.
+                    </p>
+                </div>
+                <div className="bg-green-900/50 border-l-4 border-green-700 p-4 rounded-r-lg">
+                    <p className="font-semibold text-green-300">Collaboration Key (Share ID)</p>
+                    {/* NOTE: window.confirm/alert replaced with console.log/navigator.clipboard for safety in the container */}
+                    <p onClick={() => { navigator.clipboard.writeText(userId); console.log('User ID copied to clipboard:', userId); }} className="text-xs text-green-400 mt-1">
+                        Click the User ID below to copy it.
+                    </p>
+                    <p className="font-mono text-xs mt-1 p-2 bg-green-800 rounded-lg cursor-pointer truncate hover:bg-green-700 transition text-green-100">
+                        {userId || 'N/A'}
+                    </p>
+                </div>
+            </div>
+        </div>
+    );
+    
+    const SubscriptionList = () => (
+        <div className="bg-gray-800 p-6 rounded-xl card lg:col-span-3">
+            <div className="flex justify-between items-center mb-4 border-b border-gray-700 pb-4">
+                <h3 className="text-xl font-semibold text-gray-100">Your Streaming Subscriptions ({activeSubscriptionCount})</h3>
+                <button 
+                    onClick={() => setIsModalOpen(true)}
+                    className="flex items-center space-x-1 px-3 py-1 text-sm font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 transition">
+                    <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4" /></svg>
+                    <span>Subscription</span>
+                </button>
+            </div>
+            {subscriptions.length === 0 ? (
+                <p className="text-center text-gray-400 italic mt-10">Use the button above to add your first streaming service! (Mock data will only load if your list is empty).</p>
+            ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    {subscriptions.map(sub => {
+                        const nextBill = getNextBillingDate(sub.lastBilled);
+                        const statusColor = sub.status === SubscriptionStatus.ACTIVE ? 'text-green-300 bg-green-900/50' :
+                                            sub.status === SubscriptionStatus.PAUSED ? 'text-yellow-300 bg-yellow-900/50' :
+                                            'text-blue-300 bg-blue-900/50';
+                        const monthlyCost = sub.cycle === SubscriptionCycle.ANNUALLY ? sub.cost / 12 : sub.cost;
+                                            
+                        return (
+                            <div key={sub.id} className="p-4 border border-gray-700 rounded-lg hover:shadow-md transition duration-150">
+                                <div className="flex justify-between items-start">
+                                    <h4 className="text-lg font-bold text-gray-100">{sub.name}</h4>
+                                    <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${statusColor}`}>
+                                        {sub.status}
+                                    </span>
+                                </div>
+                                <p className="text-2xl font-extrabold text-indigo-400 mt-1">{formatCurrency(sub.cost)}</p>
+                                <p className="text-sm text-gray-400">
+                                    {sub.cycle} 
+                                    {sub.cycle === SubscriptionCycle.ANNUALLY && ` (~${formatCurrency(monthlyCost)}/mo)`}
+                                </p>
+                                
+                                <div className="mt-3 text-xs border-t border-gray-700 pt-2">
+                                    <p className="font-medium text-gray-300">Next Bill:</p>
+                                    <p className="text-gray-200">{nextBill instanceof Date ? nextBill.toLocaleDateString() : nextBill}</p>
+                                    {sub.email && <p className="text-gray-400 truncate">Account: {sub.email}</p>}
+                                </div>
+
+                                <div className="mt-3 flex justify-end space-x-2">
+                                    <button onClick={() => handleEditSubscription(sub)} title="Edit" className="text-indigo-400 hover:text-indigo-300 transition">
+                                        <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" /></svg>
+                                    </button>
+                                    <button onClick={() => handleDelete('subscriptions', sub.id)} title="Delete" className="text-red-500 hover:text-red-400 transition">
+                                        <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.86 12.14A2 2 0 0116.14 21H7.86a2 2 0 01-1.99-1.86L5 7m5 4v6m4-6v6m-8-2h12" /></svg>
+                                    </button>
+                                </div>
+                            </div>
+                        );
+                    })}
+                </div>
+            )}
+        </div>
+    );
+
+    // --- Main Render ---
+    return (
+        <div className="min-h-screen bg-gray-900 p-4 sm:p-8 font-sans">
+            <header className="max-w-7xl mx-auto mb-8 text-center">
+                <div className="flex flex-col items-center justify-center border-b border-gray-700 pb-4">
+                    
+                    {/* Stream Buddy Graphic - FIXED with Placeholder URL */}
+                    <img 
+                        src="https://placehold.co/500x150/4f46e5/ffffff?text=Stream+Buddy" 
+                        alt="Stream Buddy Logo" 
+                        className="max-w-xs sm:max-w-sm md:max-w-md lg:max-w-lg mx-auto rounded-xl" 
+                    /> 
+
+                    <h2 className="text-4xl sm:text-5xl font-extrabold text-white mt-4 tracking-tight">Stream Buddy</h2>
+                    <p className="text-xl text-indigo-400 mt-2">Optimize Your Viewing, Maximize Your Savings.</p>
+                </div>
+                <div className="mt-4 flex flex-col sm:flex-row justify-center space-y-2 sm:space-y-0 sm:space-x-4">
+                    <div className="bg-indigo-600/10 p-3 rounded-xl border border-indigo-500/30">
+                        <p className="text-lg text-white font-medium">Total Active Subscriptions: <span className="text-indigo-400 font-bold">{activeSubscriptionCount}</span></p>
+                    </div>
+                    <div className="bg-indigo-600/10 p-3 rounded-xl border border-indigo-500/30">
+                        <p className="text-lg text-white font-medium">Estimated Monthly Cost: <span className="text-green-400 font-bold">{formatCurrency(totalMonthlyCost)}</span></p>
+                    </div>
+                </div>
+            </header>
+
+            <main className="max-w-7xl mx-auto space-y-8">
+                {/* Subscriptions */}
+                <SubscriptionList />
+
+                <div className="grid grid-cols-1 xl:grid-cols-3 gap-8">
+                    {/* Content Queue */}
+                    <ContentQueueList />
+
+                    {/* Optimization Panel */}
+                    <OptimizationPanel />
+                </div>
+                
+                <div className="grid grid-cols-1 xl:grid-cols-3 gap-8">
+                    {/* Deals and Events Panel */}
+                    <DealsAndEventsPanel />
+                </div>
+            </main>
+
+            {/* Modals */}
+            <Modal isOpen={isModalOpen} onClose={() => { setIsModalOpen(false); setCurrentSub(null); }} title={currentSub ? 'Edit Subscription' : 'Add New Subscription'}>
+                <SubscriptionForm db={db} userId={userId} currentSub={currentSub} setCurrentSub={setCurrentSub} setIsModalOpen={setIsModalOpen} />
+            </Modal>
+            
+            <Modal isOpen={isContentModalOpen} onClose={() => { setIsContentModalOpen(false); setCurrentContent(null); }} title={currentContent ? 'Edit Content' : 'Add New Content'}>
+                <ContentForm db={db} userId={userId} currentContent={currentContent} setCurrentContent={setCurrentContent} setIsContentModalOpen={setIsContentModalOpen} subscriptions={subscriptions} />
+            </Modal>
+        </div>
+    );
+};
+
+export default App;
